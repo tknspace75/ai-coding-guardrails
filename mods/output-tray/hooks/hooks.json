@@ -1,0 +1,1 @@
+{ "description": "Output Tray hooks module", "modules": ["./register.tsx"] }

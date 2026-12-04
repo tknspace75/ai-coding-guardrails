@@ -1,0 +1,9 @@
+{
+  "name": "usage-band",
+  "version": "0.4.2",
+  "description": "A bar above the prompt: five-hour and weekly limit use, context fill, how long the prompt cache stays warm (with keep-warm buttons), last-prompt and session cost, a suggested model and effort, and Wrap up, Compact and Handoff buttons. It only suggests; it never changes the model or effort. Keep-warm sends one small model request, billed like any other, shortly before the prompt cache would expire, only after you press it; each press adds an hour (up to 4), and 'Until I stop' keeps going about every 50 minutes until Stop, a compaction or a failed request, and ends after 24 hours with no message from you. Wrap up asks Claude to commit this session's work and push it.",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "tknspace75"
+  }
+}

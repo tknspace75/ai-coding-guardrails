@@ -1,0 +1,23 @@
+Installed plugins:
+
+  ❯ alpha-tools@example-market
+    Version: 1.2.0
+    Scope: user
+    Status: ✔ enabled
+
+  ❯ beta-docs@example-market
+    Version: 0.4.1
+    Scope: user
+    Status: ✔ enabled
+
+  ❯ gamma-render@example-market
+    Version: 2.0.3
+    Scope: user
+    Status: ✘ disabled
+
+  ❯ delta-lint@local-mods
+    Version: 0.1.0
+    Read from: C:\home\me\src\demo-plugins\delta-lint
+    Scope: user
+    Status: ✔ enabled
+

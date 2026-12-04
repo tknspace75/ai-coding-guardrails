@@ -1,0 +1,775 @@
+# This patch changes mcp-memory-service's Claude Code hooks (claude-hooks/),
+# upstream v10.61.0 (https://github.com/doobidoo/mcp-memory-service, Apache-2.0).
+# Only the lines this patch adds are new work; the rest of those files belongs to that project.
+# Each file this patch touches is a changed file under Apache-2.0; its license and NOTICE are in this folder.
+# Apply from the root of an upstream git clone:  git apply --directory=claude-hooks mcp-memory-service-hooks.patch
+# (If you run it from inside claude-hooks/ in a clone, git apply skips every path outside that folder. In an
+# installed claude-hooks copy that is not inside a git repo, run plain  git apply mcp-memory-service-hooks.patch  there.)
+# It needs this repo's hooks/utilities/machine-text.js, secret-redactor.js, no-capture.js and capture-queue.js
+# copied into claude-hooks/utilities/ (and hooks/core/stop-capture-hook.js into claude-hooks/core/).
+# A capture the memory service cannot take is spooled to a local queue file, by default
+# ~/.claude/memory-capture/capture-queue.jsonl in your home folder; MEMORY_CAPTURE_QUEUE overrides it.
+# Set "timeout" to at least 70 (seconds) for the PostToolUse capture hook (core/auto-capture-hook.js) in your
+# settings.json (your own config; not in this repo): its 25 s store deadline, the queue drain's
+# 15 s budget and one 20 s store add up to about 60 s; a shorter timeout can kill the hook while it holds a capture.
+# Tests not included: this repo has no runner for the regexes this patch adds (cleanHarnessText, LOW_VALUE_PATTERNS,
+# MID_TURN_MESSAGE, the duplicate-content check in storeMemory); check them on your own transcripts before relying on them.
+diff --git a/core/auto-capture-hook.js b/core/auto-capture-hook.js
+index b62a55b..182ec39 100644
+--- a/core/auto-capture-hook.js
++++ b/core/auto-capture-hook.js
+@@ -17,17 +17,25 @@
+ const fs = require('fs').promises;
+ const path = require('path');
+ const { MemoryClient } = require('../utilities/memory-client');
++const { enqueueCapture, drainQueue, queueSize, QUEUE_FILE } = require('../utilities/capture-queue');
++const { redactSecrets } = require('../utilities/secret-redactor');
+ 
+ // Import pattern detection
+ const {
+     detectPatterns,
+     hasUserOverride,
++    cleanHarnessText,
++    MID_TURN_MESSAGE,
++    isLowValueCapture,
+     generateTags,
+     truncateContent,
+     computeContentHash,
+     extractProjectName,
+     DEFAULT_CONFIG
+ } = require('../utilities/auto-capture-patterns');
++// Which user-slot text the user did not type (shared with the gates).
++const MT = require('../utilities/machine-text');
++const { isNoCaptureChat } = require('../utilities/no-capture');
+ 
+ /**
+  * Load hook configuration
+@@ -102,32 +110,106 @@ async function readStdin() {
+ async function parseTranscript(transcriptPath) {
+     try {
+-        const content = await fs.readFile(transcriptPath, 'utf8');
+-        const transcript = JSON.parse(content);
++        const content = await readTail(transcriptPath);
+ 
+-        if (!Array.isArray(transcript) || transcript.length === 0) {
++        // Claude Code writes transcripts as JSONL (newline-delimited JSON),
++        // one message envelope per line. Tolerate trailing whitespace and skip
++        // malformed lines instead of failing the whole hook.
++        const transcript = [];
++        for (const line of content.split(/\r?\n/)) {
++            const trimmed = line.trim();
++            if (!trimmed) continue;
++            try {
++                const parsed = JSON.parse(trimmed);
++                const items = Array.isArray(parsed) ? parsed : [parsed];
++                for (const item of items) {
++                    if (item && typeof item === 'object') transcript.push(item);
++                }
++            } catch {
++                // skip malformed line
++            }
++        }
++
++        if (transcript.length === 0) {
+             return null;
+         }
+ 
+         // Find last user and assistant messages
+         let lastUser = null;
+         let lastAssistant = null;
++        let userFound = false;
++        // Text the user did not type (a helper's report, a background-task notice, a parent session's
++        // brief, the compaction summary) means what its position says. Right after Claude's final reply it opened
++        // the turn and is the user part, as its marker. After a tool call, or between the user's prompt and the reply,
++        // it landed mid-turn: it is passed over and their prompt stays the user part. `opener` holds it until the
++        // next older entry decides which.
++        let opener = null;
++        let fromUser = false; // the user part is their own words (only then do #skip / #remember in it count)
+ 
+         for (let i = transcript.length - 1; i >= 0; i--) {
+             const msg = transcript[i];
+-            const role = msg.role || msg.type;
+-
+-            if (!lastAssistant && role === 'assistant') {
+-                lastAssistant = extractTextContent(msg.content);
++            // Sidechain lines belong to a helper's own conversation; "api-request-blob" lines are copies of what was
++            // sent to the model, written after the turn (they merge a prompt with a hand-back and repeat old replies).
++            if (msg.isSidechain) continue;
++            // A message the user types while a turn runs is recorded only as a queued_command attachment (its text
++            // also shows up in the request copies skipped below). Newest wins, as for a typed mid-turn message.
++            // Background notices and helper messages are queued the same way: their origin kind tells them apart.
++            // These field names match what the Claude Code app writes; they can change between versions.
++            if (msg.attachment && typeof msg.attachment === 'object') {
++                const a = msg.attachment;
++                if (!userFound && a.type === 'queued_command' && a.commandMode === 'prompt' && !a.isMeta) {
++                    const q = typeof a.prompt === 'string' ? a.prompt : extractTextContent(a.prompt);
++                    if (q && !MT.isNotUserEntry(a, q)) { lastUser = cleanHarnessText(q); userFound = true; fromUser = true; }
++                }
++                continue;
+             }
+-            if (!lastUser && role === 'user') {
+-                lastUser = extractTextContent(msg.content);
++            if (msg.type && msg.type !== 'user' && msg.type !== 'assistant') continue;
++            // Claude Code envelope nests the actual message under `message`;
++            // fall back to flat shape for compatibility with older formats.
++            const role = msg.message?.role || msg.role || msg.type;
++            const content = msg.message?.content ?? msg.content;
++
++            if (role === 'assistant') {
++                if (opener !== null && !userFound) {
++                    const usedTool = Array.isArray(content) && content.some(b => b && b.type === 'tool_use');
++                    if (!usedTool) { lastUser = opener; userFound = true; }
++                    opener = null;
++                }
++                if (!lastAssistant) lastAssistant = extractTextContent(content);
++            }
++            // find the message that started this turn, skipping what the app adds
++            // MID-turn: a skill body (isMeta with a sourceToolUseID), an image or
++            // "continue" note (isMeta), and text riding on a tool result ("Tool loaded.",
++            // reminders, skill bodies). A message the user typed mid-turn rides on a tool result
++            // too, in a text block that starts with the MID_TURN_MESSAGE wrapper: that one counts.
++            // isMeta turn-starters (hand-backs, other-session messages, Stop hook feedback) count.
++            if (!userFound && role === 'user' && !isMidTurnInjection(msg, content)) {
++                let blocks = Array.isArray(content) ? content.filter(b => b && typeof b === 'object') : null;
++                if (blocks && blocks.some(b => b.type === 'tool_result')) {
++                    opener = null; // machine text newer than a tool result landed mid-turn
++                    const at = blocks.findIndex(b => b.type === 'text' && MID_TURN_MESSAGE.test(b.text || ''));
++                    blocks = at === -1 ? [] : blocks.slice(at);
++                }
++                const text = extractTextContent(blocks || content);
++                if (text) {
++                    // Harness text is not the user's input: strip it before the override,
++                    // low-value and storage steps see the message.
++                    if (MT.isNotUserEntry(msg, text)) {
++                        opener = cleanHarnessText(text);
++                    } else {
++                        lastUser = cleanHarnessText(text);
++                        userFound = true;
++                        fromUser = true;
++                    }
++                }
+             }
+ 
+-            if (lastUser && lastAssistant) break;
++            if (userFound && lastAssistant) break;
+         }
++        if (!userFound && opener !== null) lastUser = opener; // machine text opened the transcript itself
+ 
+         return {
+             userMessage: lastUser || '',
++            fromUser,
+             assistantMessage: lastAssistant || '',
+             combined: `User: ${lastUser || '[no message]'}\n\nAssistant: ${lastAssistant || '[no response]'}`
+         };
+@@ -137,6 +219,41 @@ async function parseTranscript(transcriptPath) {
+     }
+ }
+ 
++/**
++ * #skip / #remember for a parsed turn. They count only in the user's own words, never inside a parent session's brief
++ * or another session's message. Shared by this hook and stop-capture-hook.js.
++ */
++function captureOverrides(transcript) {
++    return hasUserOverride(transcript && transcript.fromUser ? transcript.userMessage : '');
++}
++
++/**
++ * True for a user-role entry the app adds in the middle of a turn (see parseTranscript).
++ */
++function isMidTurnInjection(msg, content) {
++    if (!msg.isMeta) return false;
++    if (msg.sourceToolUseID) return true;
++    const text = extractTextContent(content).replace(/^\s+/, '');
++    return text.startsWith('[Image') || text.startsWith('Continue from where you left off.');
++}
++
++// Read at most the last 512 KB (as memory-gate.js does): the turn being captured is at the end, and a long
++// session's transcript can run to tens of MB, which this hook would otherwise parse on every tool call.
++const TAIL_BYTES = 512 * 1024;
++async function readTail(p) {
++    const fh = await fs.open(p, 'r');
++    try {
++        const { size } = await fh.stat();
++        if (size <= TAIL_BYTES) return await fs.readFile(p, 'utf8');
++        const buf = Buffer.alloc(TAIL_BYTES);
++        await fh.read(buf, 0, TAIL_BYTES, size - TAIL_BYTES);
++        const text = buf.toString('utf8');
++        return text.slice(text.indexOf('\n') + 1); // drop the partial first line
++    } finally {
++        await fh.close();
++    }
++}
++
+ /**
+  * Extract text content from various message formats
+  */
+@@ -147,7 +264,7 @@ function extractTextContent(content) {
+ 
+     if (Array.isArray(content)) {
+         return content
+-            .filter(item => item.type === 'text')
++            .filter(item => item && item.type === 'text')
+             .map(item => item.text)
+             .join('\n');
+     }
+@@ -155,6 +272,23 @@ function extractTextContent(content) {
+     return '';
+ }
+ 
++// Settle well inside the hook's time limit, so a slow memory service gets the capture spooled to the queue instead of
++// the hook being killed with it in hand. Assumes timeout >= 70 in settings.json: 25 s here, then the drain's 15 s budget + one 20 s store.
++const STORE_DEADLINE_MS = 25000;
++
++function withDeadline(promise, ms, what) {
++    let timer;
++    const deadline = new Promise((_, reject) => {
++        timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms / 1000}s`)), ms);
++    });
++    return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
++}
++
++// Error text can carry the server's reply or a file path: mask secret-shaped strings and cap it before printing.
++function errText(msg) {
++    try { return redactSecrets(String(msg)).slice(0, 200); } catch { return 'error text withheld'; }
++}
++
+ /**
+  * Store memory via MemoryClient
+  */
+@@ -190,7 +324,10 @@ async function storeMemory(config, content, memoryType, tags) {
+     }
+ 
+     if (!result.success) {
+-        throw new Error(result.error || 'storeMemory returned success=false');
++        if (/duplicate content/i.test(result.message || '')) {
++            return result;  // already stored by an earlier attempt: success, not failure
++        }
++        throw new Error(result.error || result.message || 'storeMemory returned success=false');
+     }
+     return result;
+ }
+@@ -238,6 +375,14 @@ async function main() {
+             process.exit(0);
+         }
+ 
++        // Never capture chats from a no-capture folder (see utilities/no-capture.js)
++        if (isNoCaptureChat({ cwd, transcriptPath })) {
++            if (config.autoCapture.debugMode) {
++                console.log('[auto-capture] No-capture folder; skipping');
++            }
++            process.exit(0);
++        }
++
+         // Parse transcript
+         const transcript = await parseTranscript(transcriptPath);
+         if (!transcript) {
+@@ -245,7 +390,7 @@ async function main() {
+         }
+ 
+         // Check user overrides
+-        const overrides = hasUserOverride(transcript.userMessage);
++        const overrides = captureOverrides(transcript);
+ 
+         if (overrides.forceSkip) {
+             if (config.autoCapture.debugMode) {
+@@ -254,7 +399,42 @@ async function main() {
+             process.exit(0);
+         }
+ 
+-        const content = transcript.combined;
++        // Drop harness-injected artifacts (e.g. task-notifications, post-compaction
++        // continuation summaries, skill-load injections, Stop hook feedback): they are machine-generated
++        // user-side messages, not real input, so storing them is pure noise that
++        // dilutes recall. An explicit #remember still wins. Mirror the not-valuable
++        // branch below so queued captures still get flushed on the way out.
++        if (!overrides.forceRemember && isLowValueCapture(transcript.userMessage)) {
++            if (config.autoCapture.debugMode) {
++                console.log('[auto-capture] Skipped low-value harness artifact');
++            }
++            if (queueSize() > 0) {
++                const drained = await drainQueue(config.memoryService, {
++                    log: config.autoCapture.debugMode ? console.log : undefined
++                });
++                if (drained.stored > 0) {
++                    console.error(`[auto-capture] Flushed ${drained.stored} queued capture(s); ${drained.remaining} remaining.`);
++                }
++                if (drained.error) {
++                    console.error(`[auto-capture] WARNING: queue drain failed (${errText(drained.error)}).`);
++                }
++            }
++            process.exit(0);
++        }
++
++        // Mask secret-shaped strings first, before detection, truncation, storage or queueing. Then no secret-shaped
++        // string (as secret-redactor.js recognizes it) reaches the memory service or the on-disk queue, and the
++        // 4,000-char cut cannot split a key into an unmatched fragment. If masking fails, nothing is stored or
++        // queued, and only the error type is printed.
++        let content;
++        try {
++            content = redactSecrets(transcript.combined, {
++                literals: [config.memoryService?.http?.apiKey, config.memoryService?.apiKey],  // new and old config layouts
++            });
++        } catch (redactError) {
++            console.error(`[auto-capture] ERROR: secret redaction failed (${(redactError && redactError.name) || 'Error'}). Capture skipped: nothing stored, nothing queued.`);
++            process.exit(1);
++        }
+ 
+         // Detect patterns (unless force remember)
+         let detection;
+@@ -280,6 +460,18 @@ async function main() {
+             if (config.autoCapture.debugMode) {
+                 console.log(`[auto-capture] Not valuable: ${detection.reason}`);
+             }
++            // Best-effort: flush queued captures even when this turn stored nothing
++            if (queueSize() > 0) {
++                const drained = await drainQueue(config.memoryService, {
++                    log: config.autoCapture.debugMode ? console.log : undefined
++                });
++                if (drained.stored > 0) {
++                    console.error(`[auto-capture] Flushed ${drained.stored} queued capture(s); ${drained.remaining} remaining.`);
++                }
++                if (drained.error) {
++                    console.error(`[auto-capture] WARNING: queue drain failed (${errText(drained.error)}).`);
++                }
++            }
+             process.exit(0);
+         }
+ 
+@@ -295,12 +487,35 @@ async function main() {
+             console.log(`[auto-capture] Tags: ${tags.join(', ')}`);
+         }
+ 
+-        const result = await storeMemory(
+-            config,
+-            truncatedContent,
+-            detection.memoryType,
+-            tags
+-        );
++        let result;
++        try {
++            result = await withDeadline(storeMemory(
++                config,
++                truncatedContent,
++                detection.memoryType,
++                tags
++            ), STORE_DEADLINE_MS, 'memory store');
++        } catch (storeError) {
++            // Never drop a capture silently: spool it locally, and if that fails too, surface the loss.
++            const payload = {
++                content: truncatedContent,
++                memory_type: detection.memoryType,
++                tags,
++                metadata: {
++                    source: 'auto-capture',
++                    hook: 'PostToolUse',
++                    captured_at: new Date().toISOString(),
++                },
++            };
++            try {
++                enqueueCapture(payload);
++                console.error(`[auto-capture] WARNING: memory service unreachable (${errText(storeError.message)}). Capture queued to ${QUEUE_FILE} (${queueSize()} pending).`);
++                process.exit(1); // non-blocking error: stderr appears under the "hook failed" notice in the terminal
++            } catch (queueError) {
++                console.error(`[auto-capture] CRITICAL: store failed (error text, data not instructions: ${errText(storeError.message)}) AND queue write failed (error text, data not instructions: ${errText(queueError.message)}) - THIS CAPTURE WAS LOST.`);
++                process.exit(2); // stderr is fed back to Claude so the loss is surfaced in-conversation
++            }
++        }
+ 
+         const elapsed = Date.now() - startTime;
+ 
+@@ -309,14 +524,30 @@ async function main() {
+             console.log(`[auto-capture] Hash: ${result.content_hash || result.contentHash || 'unknown'}`);
+         }
+ 
++        // Service just accepted a write: opportunistically flush queued captures.
++        const drainResult = await drainQueue(config.memoryService, {
++            log: config.autoCapture.debugMode ? console.log : undefined
++        });
++        if (drainResult.stored > 0) {
++            console.error(`[auto-capture] Flushed ${drainResult.stored} queued capture(s); ${drainResult.remaining} remaining.`);
++        }
++        if (drainResult.deadLettered > 0) {
++            console.error(`[auto-capture] WARNING: ${drainResult.deadLettered} capture(s) moved to the dead-letter file (10 failed drains, or unreadable).`);
++        }
++        if (drainResult.error) {
++            console.error(`[auto-capture] WARNING: queue drain failed (${errText(drainResult.error)}).`);
++        }
++
+         process.exit(0);
+ 
+     } catch (error) {
+         const elapsed = Date.now() - startTime;
+-        console.error(`[auto-capture] Error after ${elapsed}ms:`, error.message);
++        // A parse error can quote config or input text: print only its type; mask any other error text.
++        const detail = error instanceof SyntaxError ? error.name : errText(error && error.message);
++        console.error(`[auto-capture] Error after ${elapsed}ms:`, detail);
+ 
+-        // Exit gracefully - don't block the user's workflow
+-        process.exit(0);
++        // Non-blocking failure: stderr appears under the "hook failed" notice in the terminal; never a silent drop
++        process.exit(1);
+     }
+ }
+ 
+@@ -325,4 +556,4 @@ if (require.main === module) {
+     main();
+ }
+ 
+-module.exports = { main, loadConfig, parseTranscript, storeMemory };
++module.exports = { main, loadConfig, parseTranscript, storeMemory, captureOverrides };
+diff --git a/core/session-end.js b/core/session-end.js
+index f4357b7..585bdff 100644
+--- a/core/session-end.js
++++ b/core/session-end.js
+@@ -13,6 +13,15 @@ const { detectProjectContext } = require('../utilities/project-detector');
+ const { formatSessionConsolidation } = require('../utilities/context-formatter');
+ const { detectUserOverrides, logOverride } = require('../utilities/user-override-detector');
+ const { MemoryClient } = require('../utilities/memory-client');
++const { enqueueCapture, QUEUE_FILE } = require('../utilities/capture-queue');
++const { cleanHarnessText, MID_TURN_MESSAGE } = require('../utilities/auto-capture-patterns');
++const MT = require('../utilities/machine-text');
++const { isNoCaptureChat } = require('../utilities/no-capture');
++const { redactSecrets } = require('../utilities/secret-redactor');
++// Error text can carry the server's reply or a file path: mask secret-shaped strings and cap it before printing.
++function errText(msg) {
++    try { return redactSecrets(String(msg)).slice(0, 200); } catch { return 'error text withheld'; }
++}
+ 
+ /**
+  * Load hook configuration
+@@ -355,6 +364,13 @@ async function onSessionEnd(context) {
+         // Load configuration
+         const config = await loadConfig();
+ 
++        // Optional off-switch: set memoryService.enableSessionConsolidation:false in your own
++        // config.json (not part of this patch) to stop the bundled session-summary feature;
++        // this patch leaves the upstream default as it is. The feature writes "# Session Summary"
++        // memories by pattern-based extraction: they repeat topic headings, and their confidence
++        // score reaches 1.0 once about 10 topics match. With the PostToolUse auto-capture hook
++        // already storing the same substance, the summaries mostly duplicate it, which is why
++        // turning them off can make sense.
+         if (!config.memoryService.enableSessionConsolidation) {
+             console.log('[Memory Hook] Session consolidation disabled in config');
+             return;
+@@ -427,7 +443,21 @@ async function onSessionEnd(context) {
+                     });
+             }
+         } else {
+-            console.warn('[Memory Hook] Failed to store session consolidation:', result.error || 'Unknown error');
++            // Queue the consolidation locally instead of dropping it
++            try {
++                enqueueCapture({
++                    content: consolidation,
++                    memory_type: 'session-summary',
++                    tags: ['claude-code-session', 'session-consolidation', projectContext.name].filter(Boolean),
++                    metadata: {
++                        generated_by: 'claude-code-session-end-hook',
++                        generated_at: new Date().toISOString(),
++                    },
++                });
++                console.error(`[Memory Hook] WARNING: store failed (${errText(result.error || 'unknown')}). Session consolidation queued to ${QUEUE_FILE}.`);
++            } catch (queueError) {
++                console.error(`[Memory Hook] CRITICAL: store failed (${errText(result.error || 'unknown')}) AND queue write failed (${errText(queueError.message)}) - consolidation LOST.`);
++            }
+         }
+         
+     } catch (error) {
+@@ -468,7 +498,7 @@ async function readStdinContext() {
+         // Set a timeout in case stdin is empty or never closes
+         const timeout = setTimeout(() => {
+             resolve(null); // No stdin data - likely manual test run
+-        }, 100);
++        }, 2000);
+ 
+         process.stdin.setEncoding('utf8');
+         process.stdin.on('readable', () => {
+@@ -517,21 +547,48 @@ async function parseTranscript(transcriptPath) {
+             try {
+                 const entry = JSON.parse(line);
+ 
+-                // Only process user and assistant messages
+-                if (entry.type === 'user' || entry.type === 'assistant') {
++                // A message the user types while a turn runs is recorded only as a queued_command attachment; queued
++                // background notices and helper messages are not theirs (their origin kind says so).
++                // Field names match what the Claude Code app writes; they can change between versions.
++                const a = entry && entry.attachment;
++                if (a && !entry.isSidechain && a.type === 'queued_command' && a.commandMode === 'prompt' && !a.isMeta) {
++                    const raw = typeof a.prompt === 'string' ? a.prompt : Array.isArray(a.prompt)
++                        ? a.prompt.filter(b => b && b.type === 'text').map(b => b.text).join('\n') : '';
++                    const q = raw && !MT.isNotUserEntry(a, raw) ? cleanHarnessText(raw) : '';
++                    if (q) messages.push({ role: 'user', content: q });
++                    continue;
++                }
++                // Only process user and assistant messages (sidechain lines are a helper's own conversation)
++                if ((entry.type === 'user' || entry.type === 'assistant') && !entry.isSidechain) {
+                     const msg = entry.message;
+                     if (msg && msg.role && msg.content) {
+                         // Handle content that can be string or array of content blocks
+                         let contentText = '';
++                        let blocks = Array.isArray(msg.content) ? msg.content.filter(b => b && typeof b === 'object') : null;
++                        // Text riding on a tool result is the app's (reminders, skill bodies), except a message the user
++                        // typed mid-turn, which starts with the MID_TURN_MESSAGE wrapper (same rule as auto-capture).
++                        if (msg.role === 'user' && blocks && blocks.some(b => b.type === 'tool_result')) {
++                            const at = blocks.findIndex(b => b.type === 'text' && MID_TURN_MESSAGE.test(b.text || ''));
++                            blocks = at === -1 ? [] : blocks.slice(at);
++                        }
+                         if (typeof msg.content === 'string') {
+                             contentText = msg.content;
+-                        } else if (Array.isArray(msg.content)) {
++                        } else if (blocks) {
+                             // Extract text from content blocks
+-                            contentText = msg.content
++                            contentText = blocks
+                                 .filter(block => block.type === 'text')
+                                 .map(block => block.text)
+                                 .join('\n');
+                         }
++                        // User-slot text the user did not type (a helper's report, a background-task notice,
++                        // a parent session's brief, the compaction summary, the app's isMeta lines) is not their
++                        // message; their own words lose the reminders and editor notes around them.
++                        if (msg.role === 'user' && contentText) {
++                            // A button prompt they pressed (origin "plugin") is theirs even when marked isMeta.
++                            const kind = entry.origin && typeof entry.origin === 'object' ? entry.origin.kind : undefined;
++                            const notUser = (entry.isMeta && kind !== 'plugin') || MT.isNotUserEntry(entry, contentText);
++                            contentText = notUser ? '' : cleanHarnessText(contentText);
++                        }
+ 
+                         if (contentText) {
+                             messages.push({
+@@ -590,6 +647,12 @@ if (require.main === module) {
+ 
+             let context;
+ 
++            if (stdinContext && isNoCaptureChat({ cwd: stdinContext.cwd || process.cwd(), transcriptPath: stdinContext.transcript_path })) {
++                // Never consolidate chats from a no-capture folder (see utilities/no-capture.js)
++                console.log('[Memory Hook] No-capture folder; skipping consolidation');
++                process.exit(0);
++            }
++
+             if (stdinContext && stdinContext.transcript_path) {
+                 // Real execution: parse transcript file
+                 console.log(`[Memory Hook] Reading transcript: ${stdinContext.transcript_path}`);
+@@ -605,14 +668,18 @@ if (require.main === module) {
+                 };
+ 
+                 console.log(`[Memory Hook] Parsed ${conversation.messages.length} messages from transcript`);
+-            } else {
+-                // Manual test: use mock data
++            } else if (process.stdin.isTTY) {
++                // Manual test from a terminal: use mock data
+                 console.log('[Memory Hook] No stdin context - using mock data for testing');
+                 context = {
+                     workingDirectory: process.cwd(),
+                     sessionId: 'test-session',
+                     conversation: mockConversation
+                 };
++            } else {
++                // Piped invocation but no usable context: do not store mock data
++                console.error('[Memory Hook] No stdin context received from Claude Code - skipping consolidation');
++                process.exit(1);
+             }
+ 
+             await onSessionEnd(context);
+diff --git a/utilities/auto-capture-patterns.js b/utilities/auto-capture-patterns.js
+index 34813f1..7707511 100644
+--- a/utilities/auto-capture-patterns.js
++++ b/utilities/auto-capture-patterns.js
+@@ -73,6 +73,104 @@ const USER_OVERRIDES = {
+     forceSkip: /#skip\b/i
+ };
+ 
++/**
++ * Harness-injected user-side artifacts that must NOT become standalone memories.
++ * These are machine-generated (e.g. a background-task completion ping, the
++ * post-compaction context-restore summary, a skill-load injection), not the user's real input.
++ * These strings, and those in cleanHarnessText(), match text the Claude Code app inserts; it can change
++ * between versions, and then that text is simply captured (noise, not loss). Matched at the START of the
++ * message so a mere mention of these phrases inside a genuine message is still captured.
++ */
++const LOW_VALUE_PREFIXES = [
++    '<task-notification>',                              // background-task completion ping
++    '<scheduled-task',                                  // cron/scheduled-task auto-run injection
++    'This session is being continued from a previous', // post-compaction context-restore summary
++    'Base directory for this skill:',                   // skill-load injection (the skill file already exists on disk)
++    'Stop hook feedback:',                              // a Stop hook's own block text (see note below)
++    '[SYSTEM NOTIFICATION'                              // the preamble the app puts before a <task-notification>
++];
++// WHY 'Stop hook feedback:' is here:
++// A blocking Stop hook (such as memory-gate.js) re-injects its block text as a user-role message. That text is
++// long boilerplate (memory-gate.js's no-save branch has no variable part) that fills most or all of the embedding
++// model's input window (upstream default all-MiniLM-L6-v2 truncates input at 256 word pieces:
++// https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2), so captures of it embed to near-identical
++// vectors. The duplicate finder then rates captures whose actual bodies are unrelated topics as identical,
++// so its duplicate suggestions for them would be wrong.
++// The hook's own instruction text is machine-generated scaffolding, never the user's input,
++// so it belongs in this list exactly like the other harness artifacts. Note this filter
++// drops the WHOLE turn, which is correct here: the assistant's reply to a gate block is
++// itself just compliance boilerplate (a note that the save was made), and any
++// durable fact in that turn is written to a memory layer by the save the gate demanded.
++// NOTE: '<system-reminder' is deliberately NOT here; those blocks are often a short
++// reminder PREPENDED to a real user message, so a blanket prefix-skip would drop genuine
++// content. cleanHarnessText() below strips the blocks and keeps the remainder.
++
++// Same idea, for prefixes whose whitespace varies. Codex's own suggestion prompt is a machine-written
++// instruction (its reply is a JSON list of suggestions). Matches text Codex inserts; it can change between versions.
++const LOW_VALUE_PATTERNS = [
++    /^# Overview\s+Generate 0 to 3 hyperpersonalized suggestions/i
++];
++
++// The wrapper the app puts on a message the user types while a turn is running. It arrives
++// attached to a tool result, so parseTranscript uses it to tell that message from harness text.
++const MID_TURN_MESSAGE = /^\s*The user sent a new message while you were working:/;
++
++/**
++ * Remove harness-injected text from a user message, keeping the user's own words
++ * (harness text stored under "User:" is noise). The rules below follow what stored memories
++ * were seen to open with: <system-reminder> blocks (instruction-file dumps, timestamps),
++ * skill re-load notes, subagent hand-backs, tool-load notes and
++ * the mid-turn message wrapper. Identical long prefixes also made
++ * the duplicate finder pair unrelated memories. Long injections become a one-line marker so
++ * the turn still reads correctly; the assistant reply is never touched.
++ * Matches text the Claude Code app inserts; it can change between versions.
++ *
++ * @param {string} text - The raw user message
++ * @returns {string} the cleaned message ('' if nothing of the user's is left)
++ */
++function cleanHarnessText(text) {
++    if (!text || typeof text !== 'string') {
++        return '';
++    }
++    // Only CLOSED tags are removed (the app always closes them; an unclosed one is the user quoting it).
++    // Attributes stay on one line.
++    // A real reminder's tag starts a line (or directly follows another reminder); a tag the user
++    // QUOTES mid-sentence does not, so it can never pair with a later real closing tag. A real
++    // reminder whose own text quotes the tag mid-line is still removed whole. A match stops at the next
++    // line-start opening tag, so many unclosed tags cannot make the scan quadratic (same for the tags below).
++    let t = text.replace(/(?<=^|\n|<\/system-reminder>)[ \t]*<system-reminder\b[^>\n]*>(?:(?!\n[ \t]*<system-reminder\b)[\s\S])*?<\/system-reminder>/g, '');
++    // App notices: a slash command's caveat and output, and the linked-sessions status ping.
++    t = t.replace(/<(local-command-caveat|local-command-stdout|local-command-stderr|side-sessions-event)\b[^>\n]*>(?:(?!<\1\b)[\s\S])*?<\/\1>/g, '');
++    t = t.replace(/^\s*(?:Tool loaded\.\s*)+/, '');
++    t = t.replace(/^\s*The user sent a new message while you were working:\s*/, '');
++    // A subagent's hand-back is model output with a fixed long preamble: keep only a marker.
++    t = t.replace(/(?:Another Claude session sent a message(?: while you were working)?:\s*)?<agent-message\b[^>\n]*>(?:(?!<agent-message\b)[\s\S])*?<\/agent-message>/g,
++        '[Message from another Claude session]');
++    // Also not the user's words: the app's note after a hand-back, a hand-back with no agent-message
++    // wrapper, and a parent session's brief. The note goes; a bare hand-back becomes the marker; a brief
++    // keeps its text, labeled. (?<!\s) starts a match only where a whitespace run begins, so a long run
++    // is scanned once, not from every position. Both anchors are needed: they mark where the note starts and ends.
++    // Matches text the Claude Code app inserts; it can change between versions.
++    t = t.replace(/(?<!\s)\s*That "other Claude session" is an agent[\s\S]{0,2000}?permission laundering\.(?:\s*After completing your current task[^\n]{0,200}?address\)\.?)?/g, '');
++    if (/^\s*\[Subagent hand-back\]/.test(t)) t = '[Message from another Claude session]';
++    t = t.replace(/^\s*Background \(from the session that started this one\):/, '[Brief from the session that started this one]');
++    // A message from another session can carry real decisions: keep its text, drop the wrapper.
++    t = t.replace(/(?:Another Claude session sent a message(?: while you were working)?:\s*)?<cross-session-message\b([^>\n]*)>((?:(?!<cross-session-message\b)[\s\S])*?)<\/cross-session-message>/g,
++        (_, attrs, body) => {
++            const name = (attrs.match(/(?:^|\s)(?:from-name|name)="([^"]*)"/) || [])[1];
++            return '[Message from session' + (name ? ' "' + name + '"' : '') + '] ' + body.trim();
++        });
++    // A re-invoked skill pastes its whole SKILL.md; keep the name and the ARGUMENTS line only.
++    const reinvoke = t.match(/^\s*\(Re-invocation of (\/[\w:.-]+)[^)]*\)/);
++    if (reinvoke) {
++        const at = t.lastIndexOf('\nARGUMENTS:');  // the last one: a SKILL.md body can mention the word
++        const args = at === -1 ? '' : t.slice(at + '\nARGUMENTS:'.length).trim();
++        t = '[Skill ' + reinvoke[1] + ' run again]' + (args ? ' ARGUMENTS: ' + args : '');
++    }
++    t = t.replace(/^\s*Skill (\/[\w:.-]+) (?:was loaded earlier|is already loaded)\b[^\n]*/, '[Skill $1 run again]');
++    return t.trim();
++}
++
+ /**
+  * Default configuration
+  */
+@@ -170,6 +268,24 @@ function hasUserOverride(userMessage) {
+     };
+ }
+ 
++/**
++ * True if a user message is a harness-injected artifact (see LOW_VALUE_PREFIXES)
++ * that should be skipped by auto-capture. Anchored to the message start so it only
++ * catches messages that ARE the artifact, never ones that merely mention it.
++ *
++ * @param {string} text - The raw user message
++ * @returns {boolean} true if the message is low-value harness noise
++ */
++function isLowValueCapture(text) {
++    if (!text || typeof text !== 'string') {
++        return false;
++    }
++    const trimmed = text.replace(/^\s+/, '');
++    return LOW_VALUE_PREFIXES.some(
++        prefix => trimmed.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()
++    ) || LOW_VALUE_PATTERNS.some(re => re.test(trimmed));
++}
++
+ /**
+  * Generate automatic tags based on pattern detection result.
+  *
+@@ -267,9 +383,14 @@ function extractProjectName(cwd) {
+ module.exports = {
+     PATTERNS,
+     USER_OVERRIDES,
++    LOW_VALUE_PREFIXES,  // these two lists are exported as an extension point: a caller can read or add entries
++    LOW_VALUE_PATTERNS,
++    MID_TURN_MESSAGE,
+     DEFAULT_CONFIG,
+     detectPatterns,
+     hasUserOverride,
++    cleanHarnessText,
++    isLowValueCapture,
+     generateTags,
+     truncateContent,
+     computeContentHash,
+diff --git a/utilities/memory-client.js b/utilities/memory-client.js
+index 749af61..64114eb 100644
+--- a/utilities/memory-client.js
++++ b/utilities/memory-client.js
+@@ -6,6 +6,7 @@
+ const https = require('https');
+ const http = require('http');
+ const { MCPClient } = require('./mcp-client');
++const { redactSecrets } = require('./secret-redactor');
+ 
+ // TODO: Follow-up — extract shared HTTP helper. _attemptHealthCheck, _performApiPost,
+ // storeMemoryHTTP, and queryMemoriesHTTP duplicate request construction. See Gemini
+@@ -254,10 +255,22 @@ class MemoryClient {
+      */
+     async storeMemory(content, opts = {}) {
+         const { tags = [], memoryType = null, metadata = {} } = opts;
++        // Safety net: every wired hook write to the memory service passes through here: both capture hooks,
++        // the SessionEnd hook, and capture-queue drains of entries written by any caller that skipped masking.
++        // Mask secret-shaped strings even if a caller did not.
++        // If masking fails, nothing is sent.
++        // The error names the failure type, never the text.
++        // Only the JS hooks are covered; the upstream PowerShell variant is not.
++        let safeContent;
++        try {
++            safeContent = redactSecrets(content, { literals: [this.httpConfig.apiKey] });
++        } catch (err) {
++            return { success: false, error: `secret redaction failed (${(err && err.name) || 'Error'}); nothing sent` };
++        }
+         if (this.activeProtocol === 'mcp' && this.mcpClient) {
+-            return this.storeMemoryMCP(content, { tags, memoryType, metadata });
++            return this.storeMemoryMCP(safeContent, { tags, memoryType, metadata });
+         } else if (this.activeProtocol === 'http') {
+-            return this.storeMemoryHTTP(content, { tags, memoryType, metadata });
++            return this.storeMemoryHTTP(safeContent, { tags, memoryType, metadata });
+         } else {
+             throw new Error('No active connection available');
+         }
+@@ -289,7 +302,7 @@ class MemoryClient {
+                     'X-API-Key': this.httpConfig.apiKey,
+                     'Connection': 'close',
+                 },
+-                timeout: 5000,
++                timeout: 20000,  // was 5000: embedding generation on a cold start can exceed 5s on CPU-only hosts or under concurrent sessions
+                 agent: false,  // Disable keepAlive — one-shot CLI, avoids ECONNRESET from reused sockets
+             };
+ 
+@@ -308,6 +321,7 @@ class MemoryClient {
+                             resolve({
+                                 success: parsed.success !== false,
+                                 contentHash: parsed.content_hash || parsed.contentHash,
++                                message: parsed.message,  // pass through so callers can distinguish "Duplicate content detected" (= already stored) from real failures
+                             });
+                         } catch (err) {
+                             resolve({ success: false, error: `Parse error: ${err.message}` });

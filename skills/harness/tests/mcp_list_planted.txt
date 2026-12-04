@@ -1,0 +1,6 @@
+Checking MCP server health…
+
+plugin:beta-docs:beta-docs: https://mcp.example.com/docs (HTTP) - ! Needs authentication
+browser-tools: npx -y example-browser-mcp@1.0.0 - ✔ Connected
+mailbox-renamed: https://mail.example.com/mcp (HTTP) - ✔ Connected
+notes-memory: python ./memory-server/server.py - ✔ Connected

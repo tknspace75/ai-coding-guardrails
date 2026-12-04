@@ -1,0 +1,7 @@
+hooks/state/
+hooks/context-budget.json
+hooks/codex/adapter.log
+__pycache__/
+*.pyc
+node_modules/
+skills/verified-deliverable/state/*.lock

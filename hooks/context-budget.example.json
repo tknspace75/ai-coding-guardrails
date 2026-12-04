@@ -1,0 +1,23 @@
+{
+  "_comment": "Example budgets (bytes). Copy to context-budget.json next to context-budget-gate.js and list your own always-loaded files. 'files' match by file name, only when the path contains always-loaded. 'paths' match one exact file, plus the same file in that project's .claude/worktrees/<name>/ copies. 'companion' names the on-demand file where long detail should move instead.",
+  "paths": {
+    "C:\\code\\acme-app\\CLAUDE.md": {
+      "budget": 40000,
+      "companion": "docs/HISTORY.md",
+      "label": "acme-app CLAUDE.md",
+      "note": "Project instructions every session in this repo loads."
+    }
+  },
+  "files": {
+    "rules.md": {
+      "budget": 20000,
+      "companion": "rules-long.md",
+      "note": "Rules every agent loads; the long explanations live in the companion."
+    },
+    "notes.md": {
+      "budget": 8000,
+      "companion": "notes-long.md",
+      "note": "Short facts every session needs."
+    }
+  }
+}

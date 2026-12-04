@@ -1,0 +1,4 @@
+{
+  "//": "The base config and the 'claude-code' types are not in this repo: Claude Code's mod tooling generates them locally in .claude-plugin/types/; do not commit them. Until they exist, a plain `tsc` cannot resolve this file; check the mod with `claude plugin validate` and `claude plugin test` instead.",
+  "extends": "./.claude-plugin/types/tsconfig.json"
+}

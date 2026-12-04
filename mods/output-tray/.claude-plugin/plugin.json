@@ -1,0 +1,6 @@
+{
+  "name": "output-tray",
+  "version": "0.2.4",
+  "description": "A Files (N) button above the prompt and a /tray panel listing every file Claude created or edited in this chat, including files made by shell commands and other tools (git projects), with size, age, Copy path and Open. /tray list, /tray copy <n>. Keeps recording while closed; saved per chat. Shell and sweep tracking adapted from the MIT-licensed Output Tray by Mark Kashef (Prompt Advisers, the copyright holder; see LICENSE-promptadvisers).",
+  "author": { "name": "tknspace75" }
+}
