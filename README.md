@@ -1,12 +1,14 @@
 # AI coding guardrails
 
+[![tests](https://github.com/tknspace75/ai-coding-guardrails/actions/workflows/tests.yml/badge.svg)](https://github.com/tknspace75/ai-coding-guardrails/actions/workflows/tests.yml)
+
 Hooks, skills and mods that keep AI coding agents honest. They are built for Claude Code, and 15 of the hooks also run unchanged in OpenAI Codex through an adapter, so one fix covers both.
 
 An independent project, not affiliated with or endorsed by Anthropic or OpenAI.
 
 These are the guardrails and working methods I use every day to build software with AI coding agents. I direct the AI and it writes the code, so most of what is here keeps its work honest: check before claiming, test before calling something done, and never print a password or key to the screen.
 
-Everything runs on Windows 11 with Node.js 22 and Python 3. All test suites pass on my machine. A few tests need setup first. "Running the tests" below says which. The secret gate alone is checked against 306 test cases across its four test files.
+Everything runs on Windows 11 with Node.js 22 and Python 3. `node run-tests.js` runs every test suite with one command, and GitHub runs the same command on a fresh Windows machine after every change (the badge above). A few tests need setup first. "Running the tests" below says which. The secret gate alone is checked against 306 test cases across its four test files.
 
 ## What is in this repo
 
@@ -109,7 +111,13 @@ The app decides where one mod's row sits next to another mod's, so the Files row
 
 ## Running the tests
 
-From the `hooks/` folder:
+From the repo root, one command runs every suite below except the ones that need setup (the memory-capture end-to-end test and the mods' tests). It finds the suites on disk, prints PASS or FAIL for each, and exits with 1 if any fails. Set `PYTHON` to choose the Python it uses.
+
+```powershell
+node run-tests.js
+```
+
+To run one suite on its own, from the `hooks/` folder:
 
 ```powershell
 node tests/<name>.run.js
